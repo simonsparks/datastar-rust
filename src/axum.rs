@@ -9,7 +9,7 @@ use {
         Json,
         body::Bytes,
         extract::{FromRequest, OptionalFromRequest, Query, Request},
-        http::{self},
+        http::{self, HeaderValue, header::CONTENT_TYPE},
         response::{IntoResponse, Response, sse::Event},
     },
     serde::{Deserialize, de::DeserializeOwned},
@@ -167,50 +167,113 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let json = match *req.method() {
-            http::Method::GET => {
-                let query = Query::<DatastarParam>::from_request(req, state)
-                    .await
-                    .map_err(IntoResponse::into_response)?;
+        let signals = read_signals_from_request(req, state).await?;
+        Ok(Self(signals))
+    }
+}
 
-                let signals = query.0.datastar.as_str().ok_or(
-                    (http::StatusCode::BAD_REQUEST, "Failed to parse JSON str").into_response(),
-                )?;
+/// [`ReadSignalsOrPayload`]
+///
+#[derive(Debug)]
+pub enum ReadSignalsOrPayload<T, F> {
+    /// [`ReadSignalsOrPayload::Signals`]
+    ///
+    Signals(T),
+    /// [`ReadSignalsOrPayload::ReactivePayload`]
+    ///
+    ReactivePayload(F),
+    /// [`ReadSignalsOrPayload::Payload`]
+    ///
+    Payload(F),
+}
 
-                serde_json::from_str(signals).map_err(
+impl<T, F> ReadSignalsOrPayload<T, F> {
+    /// Indicate if this was extracted from a reactive datastar request or not.
+    pub fn is_reatcive(&self) -> bool {
+        matches!(
+            self,
+            ReadSignalsOrPayload::Signals(_) | ReadSignalsOrPayload::ReactivePayload(_)
+        )
+    }
+}
+
+impl<T, F, R, S> FromRequest<S> for ReadSignalsOrPayload<T, F>
+where
+    T: DeserializeOwned,
+    F: FromRequest<S, Rejection = R>,
+    R: IntoResponse,
+    S: Send + Sync,
+    Bytes: FromRequest<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        const FORM_CONTENT_TYPE: HeaderValue =
+            HeaderValue::from_static("application/x-www-form-urlencoded");
+
+        if req.headers().get(DATASTAR_REQ_HEADER_STR).is_none() {
+            let payload = F::from_request(req, state)
+                .await
+                .map_err(|err| err.into_response())?;
+            Ok(Self::Payload(payload))
+        } else if req.headers().get(CONTENT_TYPE) == Some(&FORM_CONTENT_TYPE) {
+            let payload = F::from_request(req, state)
+                .await
+                .map_err(|err| err.into_response())?;
+            Ok(Self::ReactivePayload(payload))
+        } else {
+            let signals = read_signals_from_request(req, state).await?;
+            Ok(Self::Signals(signals))
+        }
+    }
+}
+
+async fn read_signals_from_request<T: DeserializeOwned, S: Send + Sync>(
+    req: Request,
+    state: &S,
+) -> Result<T, Response> {
+    match *req.method() {
+        http::Method::GET => {
+            let query = Query::<DatastarParam>::from_request(req, state)
+                .await
+                .map_err(IntoResponse::into_response)?;
+
+            let signals = query.0.datastar.as_str().ok_or(
+                (http::StatusCode::BAD_REQUEST, "Failed to parse JSON str").into_response(),
+            )?;
+
+            serde_json::from_str(signals).map_err(
+                #[cfg_attr(not(feature = "tracing"), expect(unused_variables))]
+                |err| {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(%err, "failed to parse JSON value");
+
+                    (
+                        http::StatusCode::BAD_REQUEST,
+                        "Failed to parse JSON value from query",
+                    )
+                        .into_response()
+                },
+            )
+        }
+        _ => {
+            let Json(json) = <Json<T> as FromRequest<S>>::from_request(req, state)
+                .await
+                .map_err(
                     #[cfg_attr(not(feature = "tracing"), expect(unused_variables))]
                     |err| {
                         #[cfg(feature = "tracing")]
-                        tracing::debug!(%err, "failed to parse JSON value");
+                        tracing::debug!(%err, "failed to parse JSON value from payload");
 
                         (
                             http::StatusCode::BAD_REQUEST,
-                            "Failed to parse JSON value from query",
+                            "Failed to parse JSON value from payload",
                         )
                             .into_response()
                     },
-                )
-            }
-            _ => {
-                let Json(json) = <Json<T> as FromRequest<S>>::from_request(req, state)
-                    .await
-                    .map_err(
-                        #[cfg_attr(not(feature = "tracing"), expect(unused_variables))]
-                        |err| {
-                            #[cfg(feature = "tracing")]
-                            tracing::debug!(%err, "failed to parse JSON value from payload");
-
-                            (
-                                http::StatusCode::BAD_REQUEST,
-                                "Failed to parse JSON value from payload",
-                            )
-                                .into_response()
-                        },
-                    )?;
-                Ok(json)
-            }
-        }?;
-        Ok(Self(json))
+                )?;
+            Ok(json)
+        }
     }
 }
 
